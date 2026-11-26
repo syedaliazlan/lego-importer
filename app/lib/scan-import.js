@@ -30,6 +30,24 @@ export function secretMatches(authorizationHeader, secret) {
   return timingSafeEqual(given, wanted);
 }
 
+/** The Retired Sets store. The app is single-merchant, installed on this store only. */
+export const LIVE_STORE = "e8r0a2-fe.myshopify.com";
+
+const MYSHOPIFY_DOMAIN = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
+
+/**
+ * Which store the scan page imports into: SCAN_IMPORT_SHOP if set, else the
+ * live store. Named on purpose: the importer's database also holds an old
+ * offline session for lego-importer.myshopify.com, and taking "the first
+ * offline session" picked that one and got 404 from Shopify (26 Nov 2026).
+ * Null when SCAN_IMPORT_SHOP is not a plain myshopify.com domain.
+ */
+export function scanImportShop(env) {
+  const raw = typeof env?.SCAN_IMPORT_SHOP === "string" ? env.SCAN_IMPORT_SHOP.trim().toLowerCase() : "";
+  if (!raw) return LIVE_STORE;
+  return MYSHOPIFY_DOMAIN.test(raw) ? raw : null;
+}
+
 /** The set number from the request body, or null if it is not one. */
 export function parseScanSetNumber(body) {
   const raw = body && typeof body === "object" ? body.setNumber : null;

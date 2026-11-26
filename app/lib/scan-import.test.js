@@ -1,8 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MIN_SECRET_LENGTH, parseScanSetNumber, scanImportConfigured, secretMatches } from "./scan-import.js";
+import {
+  LIVE_STORE,
+  MIN_SECRET_LENGTH,
+  parseScanSetNumber,
+  scanImportConfigured,
+  scanImportShop,
+  secretMatches,
+} from "./scan-import.js";
 
 const SECRET = "a".repeat(MIN_SECRET_LENGTH);
+
+test("scanImportShop: the live store unless SCAN_IMPORT_SHOP names another myshopify.com store", () => {
+  // The importer's database also holds an old offline session for
+  // lego-importer.myshopify.com, which answers 404. Never pick "any" session.
+  assert.equal(LIVE_STORE, "e8r0a2-fe.myshopify.com");
+  assert.equal(scanImportShop({}), LIVE_STORE);
+  assert.equal(scanImportShop({ SCAN_IMPORT_SHOP: "" }), LIVE_STORE);
+  assert.equal(scanImportShop({ SCAN_IMPORT_SHOP: "  Other-Shop.myshopify.com " }), "other-shop.myshopify.com");
+  assert.equal(scanImportShop({ SCAN_IMPORT_SHOP: "retiredsets.co.uk" }), null);
+  assert.equal(scanImportShop({ SCAN_IMPORT_SHOP: "https://x.myshopify.com" }), null);
+});
 
 test("scanImportConfigured: only a long enough secret counts", () => {
   assert.equal(scanImportConfigured(undefined), false);

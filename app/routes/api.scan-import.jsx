@@ -16,7 +16,7 @@
 import db from "../db.server.js";
 import { unauthenticated } from "../shopify.server.js";
 import { importSets } from "../lib/import-products.server.js";
-import { parseScanSetNumber, scanImportConfigured, secretMatches } from "../lib/scan-import.js";
+import { parseScanSetNumber, scanImportConfigured, scanImportShop, secretMatches } from "../lib/scan-import.js";
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -46,9 +46,12 @@ export async function action({ request }) {
   const setNumber = parseScanSetNumber(body);
   if (!setNumber) return json({ ok: false, message: "Send one set number, e.g. 75313." }, 400);
 
-  // One store, one offline session: the same token the Import page uses.
-  const session = await db.session.findFirst({ where: { isOnline: false }, select: { shop: true } });
-  if (!session) return json({ ok: false, message: "The importer is not installed on the store." }, 503);
+  // The live store's offline session: the same token the Import page uses.
+  // Named, never "the first one": an old dev store session is also stored.
+  const shop = scanImportShop(process.env);
+  if (!shop) return json({ ok: false, message: "SCAN_IMPORT_SHOP must be a store's myshopify.com domain." }, 503);
+  const session = await db.session.findFirst({ where: { isOnline: false, shop }, select: { shop: true } });
+  if (!session) return json({ ok: false, message: `The importer is not installed on ${shop}.` }, 503);
 
   try {
     console.log(`[scan-import] ${setNumber} requested by the scan page`);
