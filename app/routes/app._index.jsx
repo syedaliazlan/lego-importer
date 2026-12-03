@@ -239,6 +239,12 @@ export default function LegoImporterIndex() {
   // processed but not created, so "processed" here would read as a miscount.
   const summaryText = result ? `${result.importedCount} of ${result.totalRequested} created` : "";
 
+  // Sets that came in with no barcode: the tills and the scan page cannot scan
+  // them until one is added in Shopify. Listed on their own so they can be copied.
+  const noBarcodeIds = !isMinifigs && result?.results
+    ? result.results.filter((r) => r.status === "created" && r.noBarcode).map((r) => r.id)
+    : [];
+
   return (
     <s-page>
       <TitleBar title="LEGO Importer" />
@@ -324,9 +330,12 @@ export default function LegoImporterIndex() {
           ) : (
             <>
               <h1 style={{ fontSize: 22, fontWeight: 600, marginBottom: 10 }}>Import LEGO Sets</h1>
-              <p style={{ marginBottom: 20, color: "#444" }}>
-                Paste LEGO set numbers (comma-separated or one per line). Draft products will be created
-                automatically.
+              <p style={{ marginBottom: 12, color: "#444" }}>
+                Paste LEGO set numbers, one per line. Draft products will be created automatically.
+              </p>
+              <p style={{ marginBottom: 20, color: "#444", fontSize: 14 }}>
+                To price a set as it goes in, put its price after it on the same line, with a £ sign or pence, for
+                example <code>30611 £4.99</code> or <code>30522 10.00</code>. A line with a price holds just that one set.
               </p>
 
               <setsFetcher.Form method="post" action="/app/import">
@@ -337,14 +346,45 @@ export default function LegoImporterIndex() {
                   rows={5}
                   value={setsInput}
                   onChange={(e) => setSetsInput(e.target.value)}
-                  placeholder={"Example:\n10236-1\n75192-1\n8038-1, 71043-1"}
+                  placeholder={"Example:\n10236-1\n75192-1\n30611 £4.99"}
                   style={textarea}
                 />
+
+                <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 8, fontSize: 14 }}>
+                  <input type="checkbox" name="shopOnly" value="1" disabled={setsSubmitting} style={{ marginTop: 3 }} />
+                  <span>
+                    <strong>Shop only:</strong> on the tills (Point of Sale) but not on the website or the other sales
+                    channels. Tagged <code>shop-only</code>, so they can be found and put on the website later.
+                  </span>
+                </label>
+                <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 16, fontSize: 14 }}>
+                  <input type="checkbox" name="putOnSale" value="1" disabled={setsSubmitting} style={{ marginTop: 3 }} />
+                  <span>
+                    <strong>Put priced sets on sale:</strong> a set with a price goes Active straight away. A set
+                    without a price always stays a draft, so nothing goes on sale at £0.
+                  </span>
+                </label>
 
                 <button type="submit" disabled={setsSubmitting} style={primaryButton(setsSubmitting)}>
                   {setsSubmitting ? "Importing..." : "Import Sets"}
                 </button>
               </setsFetcher.Form>
+
+              {!setsSubmitting && setsResult?.ok === false && setsResult.message && (
+                <div
+                  style={{
+                    marginTop: 16,
+                    padding: 12,
+                    borderRadius: 6,
+                    background: "#fff4f4",
+                    border: "1px solid #e0b3b3",
+                    color: "#8a1f1f",
+                    fontSize: 14,
+                  }}
+                >
+                  {setsResult.message}
+                </div>
+              )}
 
               {setsSubmitting && (
                 <div style={{ marginTop: 20 }}>
@@ -365,6 +405,33 @@ export default function LegoImporterIndex() {
             {result.totalRequested > 1 && (
               <div style={{ marginBottom: 20 }}>
                 <ProgressBar percent={(result.importedCount / result.totalRequested) * 100} />
+              </div>
+            )}
+
+            {noBarcodeIds.length > 0 && (
+              <div
+                style={{
+                  marginBottom: 20,
+                  padding: 12,
+                  borderRadius: 6,
+                  background: "#fff8e6",
+                  border: "1px solid #e6cf8f",
+                  fontSize: 14,
+                }}
+              >
+                <strong>
+                  {noBarcodeIds.length} {noBarcodeIds.length === 1 ? "set has" : "sets have"} no barcode
+                </strong>{" "}
+                (Brickset had none, or it did not save). The tills and the scan page cannot scan{" "}
+                {noBarcodeIds.length === 1 ? "it" : "them"} until the barcode is added to the product in Shopify:
+                <textarea
+                  readOnly
+                  rows={Math.min(6, noBarcodeIds.length)}
+                  value={noBarcodeIds.join("\n")}
+                  onFocus={(e) => e.target.select()}
+                  style={{ ...textarea, marginTop: 8, marginBottom: 0, fontFamily: "monospace" }}
+                  aria-label="Sets with no barcode"
+                />
               </div>
             )}
 
@@ -395,6 +462,17 @@ export default function LegoImporterIndex() {
                         <>
                           Created: <strong>{row.shopifyProductTitle}</strong>{" "}
                           <span style={{ color: "#999" }}>({row.shopifyProductId})</span>
+                          {!isMinifigs && (
+                            <div style={{ color: "#555", fontSize: 12, marginTop: 2 }}>
+                              {row.onSale ? "On sale" : "Draft"}
+                              {" · "}
+                              {row.price ? `£${row.price}` : "no price"}
+                              {row.channels ? ` · ${row.channels}` : ""}
+                              {row.noBarcode ? (
+                                <span style={{ color: "#8a1f1f", fontWeight: 600 }}> · No barcode</span>
+                              ) : null}
+                            </div>
+                          )}
                           {row.stockingError ? (
                             <div style={{ color: "#8a1f1f", fontSize: 12, marginTop: 2 }}>
                               Stock locations need checking: {row.stockingError}. Open the product in Shopify,

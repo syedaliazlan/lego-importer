@@ -53,9 +53,17 @@ export async function action({ request }) {
   const session = await db.session.findFirst({ where: { isOnline: false, shop }, select: { shop: true } });
   if (!session) return json({ ok: false, message: `The importer is not installed on ${shop}.` }, 503);
 
+  // "Shop only" on the scan page: Point of Sale channel only, never the website.
+  const shopOnly = body?.shopOnly === true;
+
   try {
-    console.log(`[scan-import] ${setNumber} requested by the scan page`);
-    const result = await importSets(unauthenticated.admin(session.shop), [setNumber], process.env);
+    console.log(`[scan-import] ${setNumber} requested by the scan page${shopOnly ? " (shop only)" : ""}`);
+    const result = await importSets(unauthenticated.admin(session.shop), [setNumber], process.env, { shopOnly });
+    if (result.ok === false && !result.results?.length) {
+      // The run stopped before creating anything (e.g. no Point of Sale channel
+      // found): answer with a row so the scan page logs "not done", not "unclear".
+      return json({ ...result, results: [{ id: setNumber, status: "error", errorCode: "NOT_STARTED", message: result.message }] });
+    }
     return json(result);
   } catch (error) {
     console.error("[scan-import] failed:", error);

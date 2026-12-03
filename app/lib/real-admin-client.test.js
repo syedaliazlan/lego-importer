@@ -73,8 +73,18 @@ const json = (body, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const THROTTLED = { errors: [{ message: "Throttled", extensions: { code: "THROTTLED" } }] };
 
+// Channels as the live store lists them (catalog titles read 3 Dec 2026).
+const ONLINE = "gid://shopify/Publication/292399219063";
+const POS = "gid://shopify/Publication/292399382903";
+const GOOGLE = "gid://shopify/Publication/295959069047";
+const CHANNELS = [
+  { id: ONLINE, catalog: { title: "Channel Catalog 292399219063 for Online Store" } },
+  { id: POS, catalog: { title: "Channel Catalog 292399382903 for Point of Sale" } },
+  { id: GOOGLE, catalog: { title: "Channel Catalog 295959069047 for Google" } },
+];
+
 function makeShop() {
-  const shop = { products: [], faults: {}, existingSkus: new Set() };
+  const shop = { products: [], faults: {}, existingSkus: new Set(), channels: CHANNELS };
   shop.handle = (e) => {
     const f = shop.faults[e.op];
     if (f && f.length) {
@@ -86,8 +96,15 @@ function makeShop() {
   shop.apply = (e) => {
     const v = e.variables || {};
     switch (e.op) {
-      case "anonymous": // publications
-        return json({ data: { publications: { edges: [] } } });
+      case "anonymous": // getAvailableChannels: publication ids only, as plain imports always read them
+        return json({ data: { publications: { edges: shop.channels.map((c) => ({ node: { id: c.id } })) } } });
+      case "ImportTagProduct": {
+        const p = shop.products.find((x) => x.id === v.id);
+        for (const t of v.tags) if (!p.tags.includes(t)) p.tags.push(t);
+        return json({ data: { tagsAdd: { node: { id: p.id }, userErrors: [] } } });
+      }
+      case "ImportPublications":
+        return json({ data: { publications: { nodes: shop.channels } } });
       case "ImportLocations":
         return json({ data: { locations: { edges: LOCS.map((id) => ({ node: { id } })) } } });
       case "checkProductBySku": {
@@ -96,9 +113,20 @@ function makeShop() {
         return json({ data: { products: { edges: hit ? [{ node: { id: hit.id, title: hit.title, status: "DRAFT", variants: { edges: [] } } }] : [] } } });
       }
       case "CreateProduct": {
-        const p = { id: `gid://shopify/Product/${shop.products.length + 1}`, title: v.product.title, sku: "", barcodes: [], tracked: false, levels: new Set([WH]) };
+        const p = {
+          id: `gid://shopify/Product/${shop.products.length + 1}`,
+          title: v.product.title,
+          tags: [...(v.product.tags ?? [])],
+          status: v.product.status,
+          price: "0.00",
+          publications: [],
+          sku: "",
+          barcodes: [],
+          tracked: false,
+          levels: new Set([WH]),
+        };
         shop.products.push(p);
-        return json({ data: { productCreate: { product: { id: p.id, title: p.title, status: "DRAFT", publishedAt: null }, userErrors: [] } } });
+        return json({ data: { productCreate: { product: { id: p.id, title: p.title, status: p.status, publishedAt: null }, userErrors: [] } } });
       }
       case "getProduct": {
         const p = shop.products.find((x) => x.id === v.id);
@@ -110,7 +138,8 @@ function makeShop() {
         if (i.inventoryItem?.sku !== undefined) p.sku = i.inventoryItem.sku;
         if (i.inventoryItem?.tracked !== undefined) p.tracked = i.inventoryItem.tracked;
         if (i.barcodes) p.barcodes = i.barcodes;
-        return json({ data: { productVariantsBulkUpdate: { productVariants: [{ id: "v", sku: p.sku, inventoryPolicy: "DENY", barcodes: { nodes: p.barcodes }, inventoryItem: { id: "i", tracked: p.tracked } }], userErrors: [] } } });
+        if (i.price !== undefined) p.price = i.price;
+        return json({ data: { productVariantsBulkUpdate: { productVariants: [{ id: "v", sku: p.sku, price: p.price, inventoryPolicy: "DENY", barcodes: { nodes: p.barcodes }, inventoryItem: { id: "i", tracked: p.tracked } }], userErrors: [] } } });
       }
       case "ImportInventoryLevels": {
         const p = shop.products.find((x) => x.id.replace("Product", "InventoryItem") === v.id);
@@ -129,8 +158,16 @@ function makeShop() {
         }
         return json({ data: { inventoryBulkToggleActivation: { inventoryItem: { id: v.inventoryItemId }, inventoryLevels: newly.map((id) => ({ id: "l", location: { id }, quantities: [{ name: "available", quantity: 0 }] })), userErrors: [] } } });
       }
-      case "publishablePublish":
+      case "publishablePublish": {
+        const p = shop.products.find((x) => x.id === v.id);
+        if (p) p.publications.push(...v.input.map((x) => x.publicationId));
         return json({ data: { publishablePublish: { publishable: { id: v.id }, userErrors: [] } } });
+      }
+      case "ImportPutOnSale": {
+        const p = shop.products.find((x) => x.id === v.product.id);
+        p.status = v.product.status;
+        return json({ data: { productUpdate: { product: { id: p.id, status: p.status }, userErrors: [] } } });
+      }
       case "AttachImages":
         return json({ data: { productUpdate: { product: { id: "p", media: { nodes: [] } }, userErrors: [] } } });
       default:
@@ -341,4 +378,217 @@ test("E3 a barcode write that fails is a row warning, and the message says the b
   } finally {
     SETS["10001-1"].barcode = { EAN: "", UPC: "" };
   }
+});
+
+// ---------------------------------------------------------------- shop only, prices, put on sale (3 Dec 2026)
+
+const opOrder = () => sent.filter((s) => s.op && s.op !== "anonymous").map((s) => s.op);
+
+test("S1 a plain import is unchanged: every channel, a draft, no price, and a set with no barcode is flagged", async () => {
+  const shop = makeShop();
+  use(shop);
+  const out = await importSets(Promise.resolve({ admin }), ["10001"], ENV);
+  const row = rowsById(out)["10001"];
+  const p = shop.products[0];
+  assert.equal(row.status, "created");
+  assert.deepEqual(p.publications, [ONLINE, POS, GOOGLE]);
+  assert.equal(p.status, "DRAFT");
+  assert.equal(p.price, "0.00");
+  assert.ok(!p.tags.includes("shop-only"));
+  assert.equal(opCount("ImportPutOnSale"), 0);
+  assert.equal(row.onSale, false);
+  assert.equal(row.price, null);
+  assert.equal(row.channels, "every sales channel");
+  assert.equal(row.noBarcode, true, "Brickset had no barcode for 10001");
+  assert.equal(opCount("ImportPublications"), 0, "a plain import reads channel ids only, as before");
+  assert.equal(opCount("ImportTagProduct"), 0);
+});
+
+test("S2 shop only + priced + put on sale: Point of Sale alone, tagged, priced, and made ACTIVE last", async () => {
+  const shop = makeShop();
+  use(shop);
+  SETS["10001-1"].barcode = { EAN: "5702017155364", UPC: "" };
+  try {
+    const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "4.99" }], ENV, { shopOnly: true, putOnSale: true });
+    const row = rowsById(out)["10001"];
+    const p = shop.products[0];
+    assert.deepEqual(p.publications, [POS], "never the website or the feeds");
+    assert.ok(p.tags.includes("shop-only"));
+    assert.equal(p.price, "4.99");
+    assert.equal(p.status, "ACTIVE");
+    const order = opOrder();
+    assert.equal(order[order.length - 1], "ImportPutOnSale", "on sale only after price, channel and images");
+    assert.ok(order.indexOf("publishablePublish") < order.indexOf("ImportPutOnSale"));
+    assert.ok(order.indexOf("publishablePublish") < order.indexOf("ImportTagProduct"), "tagged shop-only only once it is on Point of Sale");
+    assert.equal(opCount("CreateProduct"), 1);
+    assert.ok(!sent.find((s) => s.op === "CreateProduct").variables.product.tags.includes("shop-only"), "not tagged at create");
+    assert.equal(row.onSale, true);
+    assert.equal(row.price, "4.99");
+    assert.equal(row.channels, "Point of Sale only");
+    assert.equal(row.noBarcode, false);
+    assert.deepEqual(row.warnings, []);
+  } finally {
+    SETS["10001-1"].barcode = { EAN: "", UPC: "" };
+  }
+});
+
+test("S3 put on sale never activates a set without a price: it stays a draft at £0", async () => {
+  const shop = makeShop();
+  use(shop);
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: null }, { id: "10002", price: "9.99" }], ENV, { putOnSale: true });
+  const rows = rowsById(out);
+  assert.equal(shop.products[0].status, "DRAFT");
+  assert.equal(shop.products[1].status, "ACTIVE");
+  assert.equal(rows["10001"].onSale, false);
+  assert.equal(opCount("ImportPutOnSale"), 1);
+});
+
+test("S4 a price without put on sale is set, and the set stays a draft", async () => {
+  const shop = makeShop();
+  use(shop);
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "12.50" }], ENV);
+  assert.equal(shop.products[0].price, "12.50");
+  assert.equal(shop.products[0].status, "DRAFT");
+  assert.equal(rowsById(out)["10001"].price, "12.50");
+});
+
+test("S5 shop only with no Point of Sale channel stops before anything is created", async () => {
+  const shop = makeShop();
+  shop.channels = CHANNELS.filter((c) => c.id !== POS);
+  use(shop);
+  const out = await importSets(Promise.resolve({ admin }), ["10001", "10002"], ENV, { shopOnly: true });
+  assert.equal(out.ok, false);
+  assert.match(out.message, /^Nothing was imported: Expected one Point of Sale channel, found 0/);
+  assert.equal(shop.products.length, 0);
+  assert.equal(opCount("CreateProduct"), 0);
+});
+
+test("S6 shop only when the channel list cannot be read stops before anything is created (no fall back to every channel)", async () => {
+  const shop = makeShop();
+  use(shop);
+  shop.faults.ImportPublications = [status(500)];
+  const out = await importSets(Promise.resolve({ admin }), ["10001"], ENV, { shopOnly: true });
+  assert.equal(out.ok, false);
+  assert.match(out.message, /Could not read the sales channels/);
+  assert.equal(shop.products.length, 0);
+});
+
+test("S7 a plain import whose channel list cannot be read still imports, unpublished, as before", async () => {
+  const shop = makeShop();
+  use(shop);
+  shop.faults.anonymous = [status(500)];
+  const out = await importSets(Promise.resolve({ admin }), ["10001"], ENV);
+  assert.equal(rowsById(out)["10001"].status, "created");
+  assert.deepEqual(shop.products[0].publications, []);
+  assert.equal(rowsById(out)["10001"].channels, "no sales channel");
+});
+
+test("S8 a price Shopify refuses: warned, and put on sale leaves it a draft", async () => {
+  const shop = makeShop();
+  use(shop);
+  // barcodes/policy, SKU, tracking pass; the 4th variant write (the price) is refused
+  shop.faults.productVariantsBulkUpdate = [
+    "pass",
+    "pass",
+    "pass",
+    () => json({ data: { productVariantsBulkUpdate: { productVariants: [], userErrors: [{ field: ["price"], message: "Price is invalid" }] } } }),
+  ];
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "4.99" }], ENV, { putOnSale: true });
+  const row = rowsById(out)["10001"];
+  assert.equal(shop.products[0].status, "DRAFT");
+  assert.equal(row.price, null);
+  assert.equal(row.onSale, false);
+  assert.ok(row.warnings.includes("price not set: set it to £4.99 in Shopify"));
+  assert.ok(row.warnings.includes("left as a draft because the price did not save"));
+  assert.equal(opCount("ImportPutOnSale"), 0);
+});
+
+test("S9 a channel publish that fails: shop-only warns it is not on the tills, and it is not put on sale", async () => {
+  const shop = makeShop();
+  use(shop);
+  shop.faults.publishablePublish = [
+    () => json({ data: { publishablePublish: { publishable: null, userErrors: [{ field: ["id"], message: "nope" }] } } }),
+  ];
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "4.99" }], ENV, { shopOnly: true, putOnSale: true });
+  const row = rowsById(out)["10001"];
+  assert.equal(shop.products[0].status, "DRAFT");
+  assert.equal(row.channels, "no sales channel");
+  assert.ok(row.warnings.some((w) => /not on the tills yet/.test(w)));
+  assert.ok(row.warnings.includes("left as a draft because it could not be put on its sales channels"));
+  assert.ok(!shop.products[0].tags.includes("shop-only"), "not tagged: the scan page must not read it as on the tills");
+  assert.equal(opCount("ImportTagProduct"), 0);
+});
+
+test("S10 Shopify refusing the status change is reported and the set stays a draft", async () => {
+  const shop = makeShop();
+  use(shop);
+  shop.faults.ImportPutOnSale = [
+    () => json({ data: { productUpdate: { product: null, userErrors: [{ field: ["status"], message: "Product can't be active" }] } } }),
+  ];
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "4.99" }], ENV, { putOnSale: true });
+  const row = rowsById(out)["10001"];
+  assert.equal(row.onSale, false);
+  assert.ok(row.warnings.some((w) => /Shopify did not put it on sale \(Product can't be active\)/.test(w)));
+});
+
+test("S11 a lost reply to the status change is re-sent (absolute write) and lands once", async () => {
+  const shop = makeShop();
+  use(shop);
+  shop.faults.ImportPutOnSale = [applyThenThrow];
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "4.99" }], ENV, { putOnSale: true });
+  assert.equal(shop.products[0].status, "ACTIVE");
+  assert.equal(rowsById(out)["10001"].onSale, true);
+});
+
+test("S12 stock tracking that did not switch on: priced, but left a draft (it could sell with none in stock)", async () => {
+  const shop = makeShop();
+  use(shop);
+  // barcodes/policy, SKU pass; the tracking write comes back with tracking still off
+  shop.faults.productVariantsBulkUpdate = [
+    "pass",
+    "pass",
+    () => json({ data: { productVariantsBulkUpdate: { productVariants: [{ id: "v", sku: "10001", price: "0.00", inventoryPolicy: "DENY", barcodes: { nodes: [] }, inventoryItem: { id: "i", tracked: false } }], userErrors: [] } } }),
+  ];
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "4.99" }], ENV, { putOnSale: true });
+  const row = rowsById(out)["10001"];
+  assert.equal(shop.products[0].status, "DRAFT");
+  assert.equal(row.onSale, false);
+  assert.equal(row.price, "4.99");
+  assert.ok(row.warnings.includes("left as a draft because stock tracking is off"));
+  assert.equal(opCount("ImportPutOnSale"), 0);
+});
+
+test("S13 no answer at all to the status change: reported as MAY be on sale, never as left a draft", async () => {
+  const shop = makeShop();
+  use(shop);
+  shop.faults.ImportPutOnSale = [applyThenThrow, throwBeforeSend, throwBeforeSend];
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "4.99" }], ENV, { putOnSale: true });
+  const row = rowsById(out)["10001"];
+  assert.equal(shop.products[0].status, "ACTIVE", "it did land");
+  assert.equal(row.onSale, false);
+  assert.ok(row.warnings.some((w) => /Shopify did not answer, so it MAY be on sale/.test(w)), row.warnings);
+  assert.ok(!row.warnings.some((w) => /left as a draft/.test(w)));
+});
+
+test("S14 a tag Shopify refuses: still on the tills only and put on sale, with a warning to add the tag", async () => {
+  const shop = makeShop();
+  use(shop);
+  shop.faults.ImportTagProduct = [() => json({ data: { tagsAdd: { node: null, userErrors: [{ field: ["tags"], message: "nope" }] } } })];
+  const out = await importSets(Promise.resolve({ admin }), [{ id: "10001", price: "4.99" }], ENV, { shopOnly: true, putOnSale: true });
+  const row = rowsById(out)["10001"];
+  const p = shop.products[0];
+  assert.deepEqual(p.publications, [POS]);
+  assert.ok(!p.tags.includes("shop-only"));
+  assert.equal(p.status, "ACTIVE");
+  assert.equal(row.channels, "Point of Sale only");
+  assert.ok(row.warnings.some((w) => /^not tagged shop-only \(nope\)/.test(w)), row.warnings);
+});
+
+test("S15 POS_PUBLICATION_ID pointing at the website stops a shop-only import before anything is created", async () => {
+  const shop = makeShop();
+  use(shop);
+  const out = await importSets(Promise.resolve({ admin }), ["10001"], { ...ENV, POS_PUBLICATION_ID: ONLINE }, { shopOnly: true });
+  assert.equal(out.ok, false);
+  assert.match(out.message, /is the Online Store channel, not Point of Sale/);
+  assert.equal(opCount("CreateProduct"), 0);
 });

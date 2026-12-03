@@ -4,6 +4,11 @@
 
 import { authenticate } from "../shopify.server.js";
 import { importSets } from "../lib/import-products.server.js";
+import { parseImportLines } from "../lib/import-input.js";
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
 
 export async function action({ request }) {
   try {
@@ -11,46 +16,42 @@ export async function action({ request }) {
     const auth = await authenticate.admin(request);
 
     const formData = await request.formData();
-    const rawIds = formData.get("ids") || "";
+    const { items, errors } = parseImportLines(formData.get("ids") || "");
 
-    const ids = rawIds
-      .toString()
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    if (ids.length === 0) {
-      return new Response(
-        JSON.stringify({
+    // A list that cannot be read in full is not started, so a mistyped price
+    // never imports a set at the wrong price or without one. Answered with 200
+    // and ok:false, which the page shows in its error box.
+    if (errors.length || items.length === 0) {
+      return json(
+        {
           ok: false,
-          message: "No IDs provided",
+          message: errors.length ? `Nothing was imported. ${errors.join(" ")}` : "No set numbers provided",
           importedCount: 0,
-          totalRequested: 0,
+          totalRequested: items.length,
           results: [],
-        }),
-        { status: 400, headers: { "Content-Type": "application/json" } }
+        },
+        200
       );
     }
 
-    const result = await importSets(auth, ids, process.env);
-
-    return new Response(JSON.stringify(result), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
+    const result = await importSets(auth, items, process.env, {
+      shopOnly: formData.get("shopOnly") === "1",
+      putOnSale: formData.get("putOnSale") === "1",
     });
 
+    return json(result, 200);
   } catch (error) {
     console.error("Import error:", error);
 
-    return new Response(
-      JSON.stringify({
+    return json(
+      {
         ok: false,
         message: error?.message || "Unexpected server error",
         importedCount: 0,
         totalRequested: 0,
         results: [],
-      }),
-      { status: 500, headers: { "Content-Type": "application/json" } }
+      },
+      500
     );
   }
 }

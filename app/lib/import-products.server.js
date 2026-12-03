@@ -5,18 +5,31 @@ import { bricksetBarcodes, describeBarcodes } from "./barcodes.js";
 import { describeStocking, stockedAtLabels } from "./inventory-locations.js";
 import {
   CONSTRUCTION_TOYS_CATEGORY_ID,
+  activateProduct,
+  addProductTags,
   attachImages,
   checkProductExists,
+  chooseChannels,
   createProduct,
   describeClientError,
   duplicateCheckFailedMessage,
   getActiveLocations,
   getAvailableChannels,
+  getSalesChannels,
   leftoverDraftMessage,
   possibleDraftMessage,
   publishToChannels,
   setUpNewVariant,
+  setVariantPrice,
 } from "./shopify-product.server.js";
+
+/**
+ * Tag on a shop-only import, added only once Shopify has confirmed it is on
+ * the Point of Sale channel alone. The portal's scan page reads it as "on the
+ * tills, not the website" (it cannot read sales channels itself), and it finds
+ * them all in the admin when they move to the website later.
+ */
+export const SHOP_ONLY_TAG = "shop-only";
 
 /**
  * Build the Shopify product input for a Brickset set.
@@ -74,22 +87,48 @@ export function buildSetProductInput(set, cleanSetNum, env = {}) {
 /**
  * Import multiple LEGO sets and create Shopify draft products using Brickset data.
  *
+ * Options, both off by default so a plain import behaves as it always has:
+ *   shopOnly  - publish to the Point of Sale channel only (tills, not the
+ *               website), then tag it "shop-only". If the Point of Sale
+ *               channel cannot be found nothing is imported at all.
+ *   putOnSale - a set that was given a price goes ACTIVE once its price,
+ *               channels and stock tracking are all confirmed. A set with no
+ *               price always stays a draft, so nothing goes on sale at £0.
+ *
  * @param {Object} auth - authenticate.admin(request)
- * @param {Array<string>} ids - list of set IDs (e.g. ["40760-1", "40539-1"])
+ * @param {Array<string | {id: string, price?: string|null}>} ids - set IDs (e.g. "40760-1"),
+ *   or {id, price} with price as "4.99" (import-input.js)
  * @param {Object} env - process.env
+ * @param {{shopOnly?: boolean, putOnSale?: boolean}} [options]
  */
-export async function importSets(auth, ids, env) {
+export async function importSets(auth, ids, env, { shopOnly = false, putOnSale = false } = {}) {
   const { admin } = await auth;
 
   const results = [];
   let importedCount = 0;
 
-  const availableChannels = await getAvailableChannels(admin);
+  // A plain import reads the channel ids exactly as it always has; only a
+  // shop-only import needs their names, to find Point of Sale.
+  const channels = shopOnly
+    ? chooseChannels(await getSalesChannels(admin), { shopOnly: true }, env)
+    : { ok: true, ids: await getAvailableChannels(admin), label: "every sales channel" };
+  if (!channels.ok) {
+    // Never fall back to every channel: that would put a shop-only set on the website.
+    return {
+      ok: false,
+      message: `Nothing was imported: ${channels.message}. The shop-only import needs the Point of Sale channel.`,
+      importedCount: 0,
+      totalRequested: ids.length,
+      results: [],
+    };
+  }
   // Every active location, read once per run: each new product is stocked at
   // all of them at zero so the POS never asks "stock at this location?".
   const locations = await getActiveLocations(admin);
 
-  for (const rawId of ids) {
+  for (const item of ids) {
+    const rawId = typeof item === "object" && item !== null ? item.id : item;
+    const price = typeof item === "object" && item !== null && item.price ? String(item.price) : null;
     const setNum = String(rawId || "").trim();
     if (!setNum) {
       results.push({
@@ -196,9 +235,28 @@ export async function importSets(auth, ids, env) {
         });
         continue;
       }
-      const { stocking, warnings, barcodesWritten } = setup;
+      const { stocking, warnings, barcodesWritten, tracked } = setup;
+      const rowWarnings = [...warnings];
 
-      await publishToChannels(admin, { productId, channelIds: availableChannels, label: setNum });
+      let priceSet = false;
+      if (price) {
+        priceSet = await setVariantPrice(admin, { productId, variantId: setup.variantId, price, label: setNum });
+        if (!priceSet) rowWarnings.push(`price not set: set it to £${price} in Shopify`);
+      }
+
+      const published = channels.ids.length
+        ? await publishToChannels(admin, { productId, channelIds: channels.ids, label: setNum })
+        : false;
+      if (shopOnly && !published) {
+        rowWarnings.push("not on the tills yet: open it in Shopify and tick Point of Sale under Sales channels");
+      }
+      // The tag says "on the tills only", so it goes on only once that is true.
+      if (shopOnly && published) {
+        const tagged = await addProductTags(admin, { productId, tags: [SHOP_ONLY_TAG], label: setNum });
+        if (!tagged.ok) {
+          rowWarnings.push(`not tagged ${SHOP_ONLY_TAG} (${tagged.message}): add the tag in Shopify so the scan page shows it as shop only`);
+        }
+      }
 
       const attachedCount = await attachImages(admin, {
         productId,
@@ -206,6 +264,30 @@ export async function importSets(auth, ids, env) {
         imageUrls: set.gallery,
         label: setNum,
       });
+
+      // Last, so the set only goes live once its price, channels, stock
+      // tracking and images are on. Without tracking it could be sold with
+      // none in stock, so it stays a draft (the scan page refuses it too).
+      let onSale = false;
+      if (putOnSale && price) {
+        if (!priceSet) {
+          rowWarnings.push("left as a draft because the price did not save");
+        } else if (!published) {
+          rowWarnings.push("left as a draft because it could not be put on its sales channels");
+        } else if (!tracked) {
+          rowWarnings.push("left as a draft because stock tracking is off");
+        } else {
+          const activated = await activateProduct(admin, { productId, label: setNum });
+          onSale = activated.ok;
+          if (!activated.ok) {
+            rowWarnings.push(
+              activated.unclear
+                ? `Shopify did not answer, so it MAY be on sale (${activated.message}): check its status in Shopify`
+                : `left as a draft: Shopify did not put it on sale (${activated.message})`
+            );
+          }
+        }
+      }
 
       importedCount += 1;
 
@@ -219,7 +301,7 @@ export async function importSets(auth, ids, env) {
         ? describeStocking(stocking)
         : `stock locations need checking (${stocking.message})`;
 
-      const warningNote = warnings.length ? `, ${warnings.join(", ")}` : "";
+      const warningNote = rowWarnings.length ? `, ${rowWarnings.join(", ")}` : "";
 
       results.push({
         id: setNum,
@@ -232,9 +314,14 @@ export async function importSets(auth, ids, env) {
         ean: set.ean || null,
         upc: set.upc || null,
         barcodes,
+        // No barcode on the variant means the tills and the scan page cannot scan it.
+        noBarcode: !barcodes.length || !barcodesWritten,
+        price: priceSet ? price : null,
+        onSale,
+        channels: published ? channels.label : "no sales channel",
         stockedAt: stockedAtLabels(stocking),
         stockingError: stocking.ok ? null : stocking.message,
-        warnings,
+        warnings: rowWarnings,
       });
     } catch (err) {
       const errorMessage = describeClientError(err);

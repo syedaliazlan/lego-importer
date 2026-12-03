@@ -204,6 +204,73 @@ export async function getAvailableChannels(admin) {
   }
 }
 
+/**
+ * Every sales channel with its name, for imports that must pick one.
+ * The name comes from the channel's catalog title, e.g. "Channel Catalog
+ * 292399382903 for Point of Sale" (Publication.name is deprecated on 2026-10:
+ * "Use `Catalog.title` instead"). Read live on the store 3 Dec 2026.
+ * Never throws.
+ * @returns {Promise<{ok: true, channels: Array<{id: string, title: string}>} | {ok: false, message: string}>}
+ */
+export async function getSalesChannels(admin, opts = {}) {
+  const query = `
+    query ImportPublications {
+      publications(first: 50) {
+        nodes { id catalog { title } }
+      }
+    }
+  `;
+  try {
+    const json = await requestWithRetries(admin, query, undefined, opts);
+    const nodes = json?.data?.publications?.nodes;
+    if (!Array.isArray(nodes)) return { ok: false, message: "Shopify did not list the sales channels" };
+    return { ok: true, channels: nodes.map((n) => ({ id: n.id, title: String(n.catalog?.title ?? "") })) };
+  } catch (err) {
+    return { ok: false, message: describeClientError(err) };
+  }
+}
+
+/** A channel's own name from its catalog title: "Channel Catalog 123 for Point of Sale" -> "Point of Sale". */
+export function channelName(title) {
+  const m = / for (.+)$/.exec(String(title ?? ""));
+  return m ? m[1].trim() : String(title ?? "").trim();
+}
+
+/**
+ * Which channels an import publishes to.
+ *   shopOnly: the Point of Sale channel alone, so the product sells on the
+ *   tills but never shows on the website or the feeds. POS_PUBLICATION_ID in
+ *   the env names it outright; otherwise it is the one channel named exactly
+ *   "Point of Sale". If that cannot be settled the import must stop: falling
+ *   back to every channel would put a shop-only product on the website.
+ *   Otherwise: every channel, as imports always have.
+ * Pure.
+ * @param {{ok: boolean, channels?: Array<{id: string, title: string}>, message?: string}} read - getSalesChannels()
+ * @returns {{ok: true, ids: string[], label: string} | {ok: false, message: string}}
+ */
+export function chooseChannels(read, { shopOnly = false } = {}, env = {}) {
+  if (!shopOnly) {
+    // Unchanged behaviour: publish wherever possible; a failed read means no publishing.
+    return { ok: true, ids: read?.ok ? read.channels.map((c) => c.id) : [], label: "every sales channel" };
+  }
+  if (!read?.ok) return { ok: false, message: `Could not read the sales channels (${read?.message ?? "no answer"})` };
+  const forced = String(env.POS_PUBLICATION_ID ?? "").trim();
+  if (forced) {
+    const hit = read.channels.find((c) => c.id === forced);
+    if (!hit) return { ok: false, message: `POS_PUBLICATION_ID ${forced} is not one of the store's sales channels` };
+    // A mistyped id (the Online Store's, say) must not put shop-only sets on the website.
+    if (channelName(hit.title) !== "Point of Sale") {
+      return { ok: false, message: `POS_PUBLICATION_ID ${forced} is the ${channelName(hit.title)} channel, not Point of Sale` };
+    }
+    return { ok: true, ids: [hit.id], label: "Point of Sale only" };
+  }
+  const pos = read.channels.filter((c) => channelName(c.title) === "Point of Sale");
+  if (pos.length !== 1) {
+    return { ok: false, message: `Expected one Point of Sale channel, found ${pos.length}` };
+  }
+  return { ok: true, ids: [pos[0].id], label: "Point of Sale only" };
+}
+
 /* ===============================================================
    PRODUCT CREATE
 =============================================================== */
@@ -405,6 +472,7 @@ const VARIANTS_BULK_UPDATE = `
       productVariants {
         id
         sku
+        price
         inventoryPolicy
         barcodes(first: 20) { nodes { value type } }
         inventoryItem { id tracked }
@@ -727,6 +795,91 @@ export async function setVariantSku(admin, { productId, variantId, sku, label = 
     return false;
   }
   return true;
+}
+
+/**
+ * Write the variant's shop price. Setting a price is absolute, so a re-sent
+ * request after a lost reply leaves the same result.
+ * @param {string} price - "4.99" (import-input.js parsePriceToken)
+ * @returns {Promise<boolean>} whether Shopify echoed that price back
+ */
+export async function setVariantPrice(admin, { productId, variantId, price, label = "", wait }) {
+  const variant = await bulkUpdateVariant(
+    admin,
+    productId,
+    { id: variantId, price },
+    label,
+    "Price update",
+    wait ? { wait } : {}
+  );
+  if (!variant || Number(variant.price) !== Number(price)) {
+    console.error(`[${label}] Price not set. Expected: ${price}, Got: ${variant?.price ?? "null"}`);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Put a product on sale: status ACTIVE. It then shows on every channel it is
+ * published to, so this runs last, after the price and the channels are set.
+ * Absolute, so it goes through requestWithRetries like the other writes.
+ *   https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/productUpdate
+ * Never throws.
+ * @returns {Promise<{ok: true} | {ok: false, unclear: boolean, message: string}>}
+ *   unclear: Shopify gave no answer (after retries), so the change may still
+ *   have landed; false when Shopify answered and refused it.
+ */
+export async function activateProduct(admin, { productId, label = "", wait }) {
+  const mutation = `
+    mutation ImportPutOnSale($product: ProductUpdateInput!) {
+      productUpdate(product: $product) {
+        product { id status }
+        userErrors { field message }
+      }
+    }
+  `;
+  try {
+    const json = await requestWithRetries(admin, mutation, { product: { id: productId, status: "ACTIVE" } }, wait ? { wait } : {});
+    const p = json?.data?.productUpdate;
+    if (p?.userErrors?.length) return { ok: false, unclear: false, message: p.userErrors.map((e) => e.message).join("; ") };
+    if (p?.product?.status !== "ACTIVE") {
+      return { ok: false, unclear: false, message: `Shopify answered status ${p?.product?.status ?? "none"}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    const message = describeClientError(err);
+    console.error(`[${label}] Put on sale failed:`, message);
+    return { ok: false, unclear: true, message };
+  }
+}
+
+/**
+ * Add tags to a product. tagsAdd only adds, so a re-sent request after a lost
+ * reply leaves the same tags.
+ *   https://shopify.dev/docs/api/admin-graphql/2026-10/mutations/tagsAdd
+ * Never throws.
+ * @returns {Promise<{ok: true} | {ok: false, message: string}>}
+ */
+export async function addProductTags(admin, { productId, tags, label = "", wait }) {
+  const mutation = `
+    mutation ImportTagProduct($id: ID!, $tags: [String!]!) {
+      tagsAdd(id: $id, tags: $tags) {
+        node { id }
+        userErrors { field message }
+      }
+    }
+  `;
+  try {
+    const json = await requestWithRetries(admin, mutation, { id: productId, tags }, wait ? { wait } : {});
+    const r = json?.data?.tagsAdd;
+    if (r?.userErrors?.length) return { ok: false, message: r.userErrors.map((e) => e.message).join("; ") };
+    if (!r?.node?.id) return { ok: false, message: "Shopify did not confirm the tag" };
+    return { ok: true };
+  } catch (err) {
+    const message = describeClientError(err);
+    console.error(`[${label}] Tagging failed:`, message);
+    return { ok: false, message };
+  }
 }
 
 /* ===============================================================
